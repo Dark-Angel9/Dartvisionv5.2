@@ -1,0 +1,1318 @@
+name: DartVision APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Installer Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Installer Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Creer la configuration
+        run: |
+          mkdir -p app/src/main/java/fr/dartvision/app
+          mkdir -p app/src/main/res/values app/src/main/res/drawable app/src/main/assets
+
+          cat > settings.gradle.kts <<'FIN'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "DartVision"
+          include(":app")
+          FIN
+
+          cat > build.gradle.kts <<'FIN'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          FIN
+
+          cat > gradle.properties <<'FIN'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx3g
+          FIN
+
+          cat > app/build.gradle.kts <<'FIN'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "fr.dartvision.app"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "fr.dartvision.app"
+                  minSdk = 28
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+                  ndk { abiFilters += "arm64-v8a" }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+              androidResources { noCompress += "task" }
+          }
+          dependencies {
+              implementation("com.google.mediapipe:tasks-vision:0.10.14")
+          }
+          FIN
+
+          cat > app/src/main/AndroidManifest.xml <<'FIN'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:label="DartVision AI"
+                  android:icon="@drawable/icone"
+                  android:allowBackup="true"
+                  android:largeHeap="true"
+                  android:theme="@style/AppTheme">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="portrait"
+                      android:windowSoftInputMode="adjustResize"
+                      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode|density|fontScale">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          FIN
+
+          cat > app/src/main/res/values/styles.xml <<'FIN'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
+                  <item name="android:windowBackground">@android:color/black</item>
+                  <item name="android:colorAccent">#2EE6A6</item>
+                  <item name="android:statusBarColor">#0B0E11</item>
+                  <item name="android:navigationBarColor">#12171C</item>
+              </style>
+          </resources>
+          FIN
+
+          cat > app/src/main/res/drawable/icone.xml <<'FIN'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#0B0E11" android:pathData="M0,0h108v108h-108z" />
+              <path android:strokeColor="#2EE6A6" android:strokeWidth="5"
+                  android:pathData="M54,24a30,30 0,1 0,0.1 0z" />
+              <path android:strokeColor="#35C9F0" android:strokeWidth="5"
+                  android:pathData="M54,40a14,14 0,1 0,0.1 0z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M54,49a5,5 0,1 0,0.1 0z" />
+          </vector>
+          FIN
+
+      - name: Telecharger le modele de suivi du corps
+        run: |
+          curl -fL --retry 4 -o app/src/main/assets/pose.task https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task
+          ls -l app/src/main/assets
+
+      - name: Creer le moteur d'analyse
+        run: |
+          cat > app/src/main/java/fr/dartvision/app/Analyzer.kt <<'FIN'
+          package fr.dartvision.app
+
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.media.MediaMetadataRetriever
+          import android.net.Uri
+          import com.google.mediapipe.framework.image.BitmapImageBuilder
+          import com.google.mediapipe.tasks.core.BaseOptions
+          import com.google.mediapipe.tasks.vision.core.RunningMode
+          import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarker
+          import kotlin.math.acos
+          import kotlin.math.atan2
+          import kotlin.math.abs
+          import kotlin.math.hypot
+          import kotlin.math.sqrt
+
+          /** Une image : 33 points, chacun avec x, y (pixels) et visibilite. */
+          class Frame(val t: Long, val p: FloatArray) {
+              fun x(i: Int): Double = p[i * 3].toDouble()
+              fun y(i: Int): Double = p[i * 3 + 1].toDouble()
+              fun v(i: Int): Double = p[i * 3 + 2].toDouble()
+              fun ok(vararg ids: Int): Boolean = ids.all { v(it) >= 0.5 }
+          }
+
+          class Shot(val release: Long, val frames: List<Frame>, val m: Map<String, Double>)
+
+          class Session(
+              val date: Long,
+              val right: Boolean,
+              val w: Int,
+              val h: Int,
+              val shots: List<Shot>
+          )
+
+          class Metric(val key: String, val label: String, val unit: String, val digits: Int, val note: String)
+
+          val METRICS = listOf(
+              Metric("arm", "Coude à l'armement", "°", 0, "mesuré"),
+              Metric("rel", "Coude au lâcher", "°", 0, "lâcher estimé"),
+              Metric("ext", "Extension finale du coude", "°", 0, "mesuré"),
+              Metric("body", "Bras / corps au lâcher", "°", 0, "lâcher estimé"),
+              Metric("wrist", "Poignet au lâcher", "°", 0, "peu fiable"),
+              Metric("lean", "Inclinaison du buste", "°", 1, "mesuré"),
+              Metric("elbowV", "Coude, déplacement vertical", " cm", 1, "estimé"),
+              Metric("elbowH", "Coude, déplacement horizontal", " cm", 1, "estimé"),
+              Metric("shoulder", "Déplacement de l'épaule", " cm", 1, "estimé"),
+              Metric("head", "Déplacement de la tête", " cm", 1, "estimé"),
+              Metric("prep", "Temps de préparation", " ms", 0, "estimé"),
+              Metric("prop", "Temps de propulsion", " ms", 0, "estimé, ± 33 ms"),
+              Metric("speed", "Vitesse max de la main", " m/s", 1, "estimé")
+          )
+
+          object Analyzer {
+              const val MAX_MS = 30_000L
+              const val STEP_MS = 33L
+
+              fun angle(f: Frame, a: Int, b: Int, c: Int): Double {
+                  val ux = f.x(a) - f.x(b)
+                  val uy = f.y(a) - f.y(b)
+                  val vx = f.x(c) - f.x(b)
+                  val vy = f.y(c) - f.y(b)
+                  val n = hypot(ux, uy) * hypot(vx, vy)
+                  if (n < 1e-6) return Double.NaN
+                  return Math.toDegrees(acos(((ux * vx + uy * vy) / n).coerceIn(-1.0, 1.0)))
+              }
+
+              fun elbowAngle(f: Frame, right: Boolean): Double {
+                  val s = if (right) 12 else 11
+                  return if (f.ok(s, s + 2, s + 4)) angle(f, s, s + 2, s + 4) else Double.NaN
+              }
+
+              fun createEngine(ctx: Context): PoseLandmarker {
+                  val options = PoseLandmarker.PoseLandmarkerOptions.builder()
+                      .setBaseOptions(BaseOptions.builder().setModelAssetPath("pose.task").build())
+                      .setRunningMode(RunningMode.VIDEO)
+                      .setNumPoses(1)
+                      .build()
+                  return PoseLandmarker.createFromOptions(ctx, options)
+              }
+
+              fun analyze(
+                  ctx: Context,
+                  uri: Uri,
+                  right: Boolean,
+                  heightCm: Double,
+                  progress: (Int, String) -> Unit,
+                  cancelled: () -> Boolean
+              ): Session {
+                  progress(0, "Chargement du moteur…")
+                  val frames = ArrayList<Frame>()
+                  var w = 0
+                  var h = 0
+                  val engine = createEngine(ctx)
+                  val video = MediaMetadataRetriever()
+                  try {
+                      video.setDataSource(ctx, uri)
+                      val duration = video
+                          .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                          ?.toLongOrNull() ?: 0L
+                      if (duration <= 0L) throw IllegalStateException("Durée de la vidéo illisible.")
+                      val end = minOf(duration, MAX_MS)
+                      var t = 0L
+                      while (t < end) {
+                          if (cancelled()) throw InterruptedException("Analyse arrêtée.")
+                          val raw = video.getScaledFrameAtTime(
+                              t * 1000L, MediaMetadataRetriever.OPTION_CLOSEST, 640, 640
+                          )
+                          if (raw != null) {
+                              val bmp = if (raw.config == Bitmap.Config.ARGB_8888) raw
+                              else raw.copy(Bitmap.Config.ARGB_8888, false)
+                              if (bmp !== raw) raw.recycle()
+                              w = bmp.width
+                              h = bmp.height
+                              val result = engine.detectForVideo(BitmapImageBuilder(bmp).build(), t)
+                              val people = result.landmarks()
+                              if (people.isNotEmpty()) {
+                                  val pts = people[0]
+                                  val data = FloatArray(99)
+                                  for (i in 0 until minOf(33, pts.size)) {
+                                      data[i * 3] = pts[i].x() * w
+                                      data[i * 3 + 1] = pts[i].y() * h
+                                      data[i * 3 + 2] = pts[i].visibility().orElse(0f)
+                                  }
+                                  frames.add(Frame(t, data))
+                              }
+                              bmp.recycle()
+                          }
+                          t += STEP_MS
+                          val pct = (t * 100 / end).toInt().coerceAtMost(100)
+                          progress(pct, "Analyse : $pct %")
+                      }
+                  } finally {
+                      try { video.release() } catch (_: Exception) { }
+                      engine.close()
+                  }
+                  if (frames.size < 10) {
+                      throw IllegalStateException("Corps non détecté. Filme de côté, corps entier visible, avec plus de lumière.")
+                  }
+                  val shots = findShots(smooth(frames), right, heightCm)
+                  return Session(System.currentTimeMillis(), right, w, h, shots)
+              }
+
+              private fun smooth(src: List<Frame>): List<Frame> = src.mapIndexed { i, f ->
+                  if (i == 0 || i == src.size - 1 || src[i + 1].t - src[i - 1].t > 100) f
+                  else {
+                      val out = f.p.copyOf()
+                      for (k in 0 until 33) {
+                          for (c in 0..1) {
+                              val j = k * 3 + c
+                              out[j] = src[i - 1].p[j] * 0.25f + f.p[j] * 0.5f + src[i + 1].p[j] * 0.25f
+                          }
+                      }
+                      Frame(f.t, out)
+                  }
+              }
+
+              private fun median(values: List<Double>): Double =
+                  if (values.isEmpty()) Double.NaN else values.sorted()[values.size / 2]
+
+              private fun range(values: List<Double>): Double =
+                  if (values.size < 2) Double.NaN
+                  else (values.maxOrNull() ?: 0.0) - (values.minOrNull() ?: 0.0)
+
+              fun findShots(fr: List<Frame>, right: Boolean, heightCm: Double): List<Shot> {
+                  val s = if (right) 12 else 11
+                  val e = s + 2
+                  val wr = s + 4
+                  val idx = s + 8
+                  val hip = s + 12
+                  val ank = s + 16
+                  val n = fr.size
+
+                  val torso = median(fr.filter { it.ok(s, hip) }
+                      .map { hypot(it.x(s) - it.x(hip), it.y(s) - it.y(hip)) })
+                  if (torso.isNaN() || torso < 5) {
+                      throw IllegalStateException("Épaule et hanche du bras lanceur mal visibles. Vérifie la main choisie et le cadrage.")
+                  }
+                  // Proportions moyennes du corps : nez-cheville 0,89 et buste 0,288 de la taille.
+                  val body = median(fr.filter { it.ok(0, ank) }.map { abs(it.y(ank) - it.y(0)) })
+                  val cm = if (!body.isNaN() && body > torso) heightCm * 0.89 / body
+                  else heightCm * 0.288 / torso
+
+                  val ang = DoubleArray(n) { elbowAngle(fr[it], right) }
+                  val omega = DoubleArray(n) { Double.NaN }
+                  val speed = DoubleArray(n) { Double.NaN }
+                  for (i in 1 until n - 1) {
+                      val dt = (fr[i + 1].t - fr[i - 1].t) / 1000.0
+                      if (dt <= 0.0 || dt > 0.2) continue
+                      omega[i] = (ang[i + 1] - ang[i - 1]) / dt
+                      if (fr[i - 1].ok(wr) && fr[i + 1].ok(wr)) {
+                          speed[i] = hypot(
+                              fr[i + 1].x(wr) - fr[i - 1].x(wr),
+                              fr[i + 1].y(wr) - fr[i - 1].y(wr)
+                          ) * cm / 100.0 / dt
+                      }
+                  }
+                  fun raised(i: Int): Boolean =
+                      fr[i].ok(s, wr) && fr[i].y(wr) < fr[i].y(s) + 0.35 * torso
+
+                  fun indices(from: Long, to: Long): List<Int> =
+                      (0 until n).filter { fr[it].t in from..to }
+
+                  val shots = ArrayList<Shot>()
+                  var last = -10_000L
+                  for (i in 1 until n - 1) {
+                      if (!(omega[i] > 220.0) || !raised(i)) continue
+                      val t = fr[i].t
+                      if (t - last < 900) continue
+                      if (indices(t - 300, t + 300).any { omega[it] > omega[i] }) continue
+
+                      val before = indices(t - 600, t).filter { !ang[it].isNaN() }
+                      val arm = before.minByOrNull { ang[it] } ?: continue
+                      val rel = indices(t - 70, t + 100)
+                          .filter { !speed[it].isNaN() && !ang[it].isNaN() && it > arm }
+                          .maxByOrNull { speed[it] } ?: continue
+                      val after = indices(fr[rel].t, fr[rel].t + 350).filter { !ang[it].isNaN() }
+                      val ext = after.maxOfOrNull { ang[it] } ?: continue
+                      if (ext - ang[arm] < 35.0) continue
+
+                      last = t
+                      val rf = fr[rel]
+                      val act = fr.subList(arm, rel + 1)
+                      val m = LinkedHashMap<String, Double>()
+                      m["arm"] = ang[arm]
+                      m["rel"] = ang[rel]
+                      m["ext"] = ext
+                      if (rf.ok(hip, s, e)) m["body"] = angle(rf, hip, s, e)
+                      if (rf.ok(e, wr, idx)) m["wrist"] = angle(rf, e, wr, idx)
+                      if (rf.ok(s, hip)) {
+                          m["lean"] = abs(Math.toDegrees(atan2(rf.x(s) - rf.x(hip), rf.y(hip) - rf.y(s))))
+                      }
+                      val el = act.filter { it.ok(e) }
+                      m["elbowV"] = range(el.map { it.y(e) }) * cm
+                      m["elbowH"] = range(el.map { it.x(e) }) * cm
+                      val sh = act.filter { it.ok(s) }
+                      m["shoulder"] = hypot(range(sh.map { it.x(s) }), range(sh.map { it.y(s) })) * cm
+                      val hd = act.filter { it.ok(0) }
+                      m["head"] = hypot(range(hd.map { it.x(0) }), range(hd.map { it.y(0) })) * cm
+                      var start = arm
+                      while (start > 0 && raised(start - 1) && ang[start - 1] < 130.0 &&
+                          fr[arm].t - fr[start - 1].t < 5000
+                      ) start--
+                      if (start < arm) m["prep"] = (fr[arm].t - fr[start].t).toDouble()
+                      m["prop"] = (rf.t - fr[arm].t).toDouble()
+                      m["speed"] = speed[rel]
+                      val clean = m.filterValues { !it.isNaN() && !it.isInfinite() }
+                      val clip = fr.filter { it.t in (rf.t - 900)..(rf.t + 500) }
+                      shots.add(Shot(rf.t, clip, clean))
+                  }
+                  return shots
+              }
+
+              fun mean(v: List<Double>): Double = if (v.isEmpty()) Double.NaN else v.sum() / v.size
+
+              fun std(v: List<Double>): Double {
+                  if (v.size < 2) return Double.NaN
+                  val a = mean(v)
+                  return sqrt(v.sumOf { (it - a) * (it - a) } / (v.size - 1))
+              }
+          }
+          FIN
+
+      - name: Creer le coach et la sauvegarde
+        run: |
+          cat > app/src/main/java/fr/dartvision/app/Coach.kt <<'FIN'
+          package fr.dartvision.app
+
+          class Advice(
+              val name: String,
+              val seen: String,
+              val why: String,
+              val fix: String,
+              val drill: String,
+              val severity: String,
+              val confidence: String
+          )
+
+          /** Regles simples. Les seuils sont des reperes de depart, pas des normes scientifiques. */
+          object Coach {
+              fun advise(s: Session): List<Advice> {
+                  val out = ArrayList<Advice>()
+                  val n = s.shots.size
+                  if (n == 0) return out
+                  val confidence = if (n >= 6) "Bonne" else if (n >= 3) "Moyenne" else "Faible (trop peu de lancers)"
+
+                  fun values(key: String) = s.shots.mapNotNull { it.m[key] }
+                  fun f(v: Double) = String.format("%.1f", v)
+                  fun level(v: Double, limit: Double) =
+                      if (v > limit * 2) "Élevée" else if (v > limit * 1.4) "Moyenne" else "Légère"
+
+                  val elbow = Analyzer.mean(values("elbowV"))
+                  if (elbow > 6.0) out.add(Advice(
+                      "Coude instable",
+                      "Ton coude bouge en moyenne de ${f(elbow)} cm en hauteur entre l'armement et le lâcher.",
+                      "Si le coude change de hauteur, le point de lâcher change aussi, et la fléchette monte ou descend.",
+                      "Garde le coude à la même hauteur jusqu'au lâcher. Il peut monter un peu juste après.",
+                      "3 × 10 gestes lents sans fléchette, puis 5 séries de 3 lancers en ne pensant qu'au coude.",
+                      level(elbow, 6.0), confidence))
+
+                  val shoulder = Analyzer.mean(values("shoulder"))
+                  if (shoulder > 5.0) out.add(Advice(
+                      "Épaule qui bouge trop",
+                      "Ton épaule se déplace en moyenne de ${f(shoulder)} cm pendant la propulsion.",
+                      "L'épaule porte tout le bras : son mouvement s'ajoute à celui du lancer.",
+                      "Stabilise d'abord l'épaule, puis lance surtout avec l'avant-bras.",
+                      "Tiens la position de visée 10 secondes, 5 fois, puis fais 5 séries de 3 lancers doux.",
+                      level(shoulder, 5.0), confidence))
+
+                  val head = Analyzer.mean(values("head"))
+                  if (head > 5.0) out.add(Advice(
+                      "Tête instable",
+                      "Ta tête se déplace en moyenne de ${f(head)} cm pendant la propulsion.",
+                      "Ta ligne de visée change pendant que tu lances.",
+                      "Garde les yeux sur la cible et la tête fixe jusqu'à l'impact.",
+                      "5 séries de 3 lancers en restant immobile une seconde après chaque impact.",
+                      level(head, 5.0), confidence))
+
+                  val ext = Analyzer.mean(values("ext"))
+                  if (ext < 145.0) out.add(Advice(
+                      "Accompagnement court",
+                      "Ton bras s'ouvre en moyenne jusqu'à ${f(ext)}° après le lâcher.",
+                      "Un geste freiné trop tôt peut rendre la vitesse et la direction irrégulières.",
+                      "Laisse la main continuer vers la cible après le lâcher, sans forcer.",
+                      "3 × 10 lancers en gardant la main tendue vers la cible une seconde.",
+                      if (ext < 125.0) "Moyenne" else "Légère", confidence))
+
+                  if (n >= 3) {
+                      val rel = Analyzer.std(values("rel"))
+                      if (rel > 10.0) out.add(Advice(
+                          "Lâcher irrégulier",
+                          "L'angle du coude au lâcher varie de ± ${f(rel)}° entre tes lancers.",
+                          "Un lâcher plus tôt ou plus tard change la hauteur d'arrivée.",
+                          "Garde le même rythme et relâche toujours au même endroit du geste.",
+                          "6 séries de 3 lancers vers la même zone, en comptant « un, deux, lâche ».",
+                          level(rel, 10.0), "Moyenne : le lâcher est estimé"))
+
+                      val props = values("prop")
+                      val spread = Analyzer.std(props)
+                      if (spread > 50.0) out.add(Advice(
+                          "Rythme irrégulier",
+                          "Ton temps de propulsion varie de ± ${f(spread)} ms.",
+                          "Un rythme variable rend la vitesse de la fléchette moins régulière.",
+                          "Arme calmement, puis accélère toujours de la même façon.",
+                          "4 séries de 5 gestes sans fléchette au métronome, puis 4 séries de 3 lancers.",
+                          level(spread, 50.0), "Faible à moyenne à 30 images/s"))
+                  }
+                  return out
+              }
+          }
+          FIN
+
+          cat > app/src/main/java/fr/dartvision/app/Store.kt <<'FIN'
+          package fr.dartvision.app
+
+          import android.content.Context
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.File
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          object Store {
+              private fun dir(ctx: Context) = File(ctx.filesDir, "sessions").apply { mkdirs() }
+
+              fun day(date: Long): String =
+                  SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.FRANCE).format(Date(date))
+
+              fun save(ctx: Context, s: Session) {
+                  val shots = JSONArray()
+                  for (shot in s.shots) {
+                      val m = JSONObject()
+                      for ((k, v) in shot.m) m.put(k, v)
+                      val frames = JSONArray()
+                      for (f in shot.frames) {
+                          val p = JSONArray()
+                          for (v in f.p) p.put(Math.round(v * 100.0) / 100.0)
+                          frames.put(JSONObject().put("t", f.t).put("p", p))
+                      }
+                      shots.put(JSONObject().put("release", shot.release).put("m", m).put("frames", frames))
+                  }
+                  val o = JSONObject().put("date", s.date).put("right", s.right)
+                      .put("w", s.w).put("h", s.h).put("shots", shots)
+                  File(dir(ctx), "${s.date}.json").writeText(o.toString())
+              }
+
+              fun load(ctx: Context): List<Session> =
+                  (dir(ctx).listFiles() ?: emptyArray())
+                      .filter { it.name.endsWith(".json") }
+                      .mapNotNull { file ->
+                          try { read(JSONObject(file.readText())) } catch (_: Exception) { null }
+                      }
+                      .sortedBy { it.date }
+
+              private fun read(o: JSONObject): Session {
+                  val list = ArrayList<Shot>()
+                  val shots = o.getJSONArray("shots")
+                  for (i in 0 until shots.length()) {
+                      val so = shots.getJSONObject(i)
+                      val mo = so.getJSONObject("m")
+                      val m = LinkedHashMap<String, Double>()
+                      for (metric in METRICS) if (mo.has(metric.key)) m[metric.key] = mo.getDouble(metric.key)
+                      val fa = so.getJSONArray("frames")
+                      val frames = ArrayList<Frame>()
+                      for (j in 0 until fa.length()) {
+                          val fo = fa.getJSONObject(j)
+                          val pa = fo.getJSONArray("p")
+                          frames.add(Frame(fo.getLong("t"), FloatArray(99) { pa.getDouble(it).toFloat() }))
+                      }
+                      list.add(Shot(so.getLong("release"), frames, m))
+                  }
+                  return Session(o.getLong("date"), o.getBoolean("right"), o.getInt("w"), o.getInt("h"), list)
+              }
+
+              fun clear(ctx: Context) {
+                  dir(ctx).listFiles()?.forEach { it.delete() }
+              }
+
+              fun csv(sessions: List<Session>): String {
+                  val sb = StringBuilder("session;lancer")
+                  for (m in METRICS) sb.append(";").append(m.label).append(" (").append(m.unit.trim()).append(")")
+                  sb.append("\n")
+                  for (s in sessions) s.shots.forEachIndexed { i, shot ->
+                      sb.append(day(s.date)).append(";").append(i + 1)
+                      for (m in METRICS) {
+                          sb.append(";")
+                          shot.m[m.key]?.let { sb.append(String.format(Locale.FRANCE, "%.1f", it)) }
+                      }
+                      sb.append("\n")
+                  }
+                  return sb.toString()
+              }
+          }
+          FIN
+
+      - name: Creer les vues graphiques
+        run: |
+          cat > app/src/main/java/fr/dartvision/app/Views.kt <<'FIN'
+          package fr.dartvision.app
+
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.Path
+          import android.graphics.RectF
+          import android.view.View
+          import kotlin.math.abs
+          import kotlin.math.hypot
+
+          val GREEN: Int = Color.parseColor("#2EE6A6")
+          val CYAN: Int = Color.parseColor("#35C9F0")
+          val GREY: Int = Color.parseColor("#93A1AD")
+
+          /** Affiche l'image de la video et un ou deux squelettes. */
+          class SkeletonView(ctx: Context) : View(ctx) {
+              var session: Session? = null
+              var a: Shot? = null
+              var b: Shot? = null
+              var bSession: Session? = null
+              var offset = 0L
+              var bitmap: Bitmap? = null
+
+              private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
+              private val links = intArrayOf(
+                  11, 12, 11, 13, 13, 15, 12, 14, 14, 16, 11, 23, 12, 24, 23, 24,
+                  23, 25, 25, 27, 24, 26, 26, 28, 15, 19, 16, 20
+              )
+              private val joints = intArrayOf(0, 11, 12, 13, 14, 15, 16, 19, 20, 23, 24, 25, 26, 27, 28)
+
+              private fun nearest(s: Shot): Frame? =
+                  s.frames.minByOrNull { abs(it.t - s.release - offset) }
+
+              override fun onDraw(canvas: Canvas) {
+                  super.onDraw(canvas)
+                  canvas.drawColor(Color.parseColor("#0B0E11"))
+                  val s = session ?: return
+                  val shot = a ?: return
+                  if (s.w <= 0 || s.h <= 0) return
+                  val scale = minOf(width.toFloat() / s.w, height.toFloat() / s.h)
+                  val ox = (width - s.w * scale) / 2f
+                  val oy = (height - s.h * scale) / 2f
+                  bitmap?.let { canvas.drawBitmap(it, null, RectF(ox, oy, ox + s.w * scale, oy + s.h * scale), null) }
+                  val fa = nearest(shot) ?: return
+                  drawBody(canvas, fa, GREEN) { x, y -> floatArrayOf(ox + x * scale, oy + y * scale) }
+
+                  val other = b ?: return
+                  val fb = nearest(other) ?: return
+                  val sa = if (s.right) 12 else 11
+                  val sb = if (bSession?.right != false) 12 else 11
+                  val la = hypot(fa.x(sa) - fa.x(sa + 12), fa.y(sa) - fa.y(sa + 12))
+                  val lb = hypot(fb.x(sb) - fb.x(sb + 12), fb.y(sb) - fb.y(sb + 12))
+                  if (lb < 1.0) return
+                  val k = (la / lb).toFloat()
+                  // Les deux squelettes sont alignes sur l'epaule et mis a la meme echelle.
+                  drawBody(canvas, fb, CYAN) { x, y ->
+                      val px = fa.x(sa).toFloat() + (x - fb.x(sb).toFloat()) * k
+                      val py = fa.y(sa).toFloat() + (y - fb.y(sb).toFloat()) * k
+                      floatArrayOf(ox + px * scale, oy + py * scale)
+                  }
+              }
+
+              private fun drawBody(c: Canvas, f: Frame, color: Int, map: (Float, Float) -> FloatArray) {
+                  val d = resources.displayMetrics.density
+                  line.color = color
+                  line.strokeWidth = 3f * d
+                  var i = 0
+                  while (i < links.size) {
+                      val p = links[i]
+                      val q = links[i + 1]
+                      if (f.ok(p, q)) {
+                          val u = map(f.x(p).toFloat(), f.y(p).toFloat())
+                          val v = map(f.x(q).toFloat(), f.y(q).toFloat())
+                          c.drawLine(u[0], u[1], v[0], v[1], line)
+                      }
+                      i += 2
+                  }
+                  line.color = Color.WHITE
+                  for (j in joints) if (f.ok(j)) {
+                      val u = map(f.x(j).toFloat(), f.y(j).toFloat())
+                      c.drawCircle(u[0], u[1], 3.5f * d, line)
+                  }
+              }
+          }
+
+          class Series(val color: Int, val points: List<Pair<Double, Double>>)
+
+          class ChartView(ctx: Context, private val series: List<Series>, private val unit: String, private val marker: Double?) : View(ctx) {
+              private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+              override fun onDraw(canvas: Canvas) {
+                  super.onDraw(canvas)
+                  val all = series.flatMap { it.points }
+                  if (all.isEmpty()) return
+                  val d = resources.displayMetrics.density
+                  val left = 48 * d
+                  val top = 12 * d
+                  val right = width - 10 * d
+                  val bottom = height - 12 * d
+                  val x0 = all.minOf { it.first }
+                  val x1 = all.maxOf { it.first }.let { if (it - x0 < 1e-6) x0 + 1.0 else it }
+                  var y0 = all.minOf { it.second }
+                  var y1 = all.maxOf { it.second }
+                  if (y1 - y0 < 1.0) { y0 -= 0.5; y1 += 0.5 }
+                  fun px(x: Double) = (left + (x - x0) / (x1 - x0) * (right - left)).toFloat()
+                  fun py(y: Double) = (bottom - (y - y0) / (y1 - y0) * (bottom - top)).toFloat()
+
+                  paint.textSize = 11 * d
+                  paint.strokeWidth = d
+                  for (k in 0..2) {
+                      val y = y0 + (y1 - y0) * k / 2.0
+                      paint.color = Color.parseColor("#26303A")
+                      canvas.drawLine(left, py(y), right, py(y), paint)
+                      paint.style = Paint.Style.FILL
+                      paint.color = GREY
+                      canvas.drawText(String.format("%.0f", y) + unit, 2 * d, py(y) + 4 * d, paint)
+                  }
+                  if (marker != null) {
+                      paint.color = Color.WHITE
+                      canvas.drawLine(px(marker), top, px(marker), bottom, paint)
+                  }
+                  for (s in series) {
+                      paint.color = s.color
+                      paint.strokeWidth = 2.5f * d
+                      paint.style = Paint.Style.STROKE
+                      val path = Path()
+                      s.points.forEachIndexed { i, p ->
+                          if (i == 0) path.moveTo(px(p.first), py(p.second)) else path.lineTo(px(p.first), py(p.second))
+                      }
+                      canvas.drawPath(path, paint)
+                      paint.style = Paint.Style.FILL
+                      if (s.points.size < 15) for (p in s.points) canvas.drawCircle(px(p.first), py(p.second), 4 * d, paint)
+                  }
+              }
+          }
+          FIN
+
+      - name: Creer l'interface
+        run: |
+          cat > app/src/main/java/fr/dartvision/app/MainActivity.kt <<'FIN'
+          package fr.dartvision.app
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.media.MediaMetadataRetriever
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.MediaStore
+          import android.text.InputType
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+          import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+          import android.view.WindowManager
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ProgressBar
+          import android.widget.ScrollView
+          import android.widget.SeekBar
+          import android.widget.TextView
+          import android.widget.Toast
+          import java.io.File
+          import java.util.concurrent.Executors
+          import kotlin.concurrent.thread
+
+          class MainActivity : Activity() {
+              private val tabs = listOf("Accueil", "Analyser", "Résultats", "Coach", "Historique")
+              private lateinit var page: LinearLayout
+              private lateinit var scroll: ScrollView
+              private lateinit var nav: LinearLayout
+              private val prefs by lazy { getSharedPreferences("reglages", MODE_PRIVATE) }
+              private val frameLoader = Executors.newSingleThreadExecutor()
+
+              private var tab = 0
+              private var sessions: List<Session> = emptyList()
+              private var current: Session? = null
+              private var shotIndex = 0
+              private var compareIndex = -1
+              private var video: Uri? = null
+              private var analyzedVideo: Uri? = null
+              private var analyzedDate = 0L
+
+              @Volatile private var running = false
+              @Volatile private var stop = false
+              @Volatile private var frameRequest = 0
+              private var percent = 0
+              private var status = "Aucune vidéo choisie."
+              private var statusView: TextView? = null
+              private var bar: ProgressBar? = null
+
+              override fun onCreate(state: Bundle?) {
+                  super.onCreate(state)
+                  val crash = File(filesDir, "erreur.txt")
+                  val previous = Thread.getDefaultUncaughtExceptionHandler()
+                  Thread.setDefaultUncaughtExceptionHandler { t, e ->
+                      try { crash.writeText(e.stackTraceToString().take(3000)) } catch (_: Exception) { }
+                      previous?.uncaughtException(t, e)
+                  }
+
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setBackgroundColor(Color.parseColor("#0B0E11"))
+                  scroll = ScrollView(this)
+                  page = LinearLayout(this)
+                  page.orientation = LinearLayout.VERTICAL
+                  page.setPadding(dp(16), dp(20), dp(16), dp(24))
+                  scroll.addView(page)
+                  root.addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+                  nav = LinearLayout(this)
+                  nav.setBackgroundColor(Color.parseColor("#12171C"))
+                  root.addView(nav, LinearLayout.LayoutParams(MATCH_PARENT, dp(58)))
+                  setContentView(root)
+
+                  sessions = Store.load(this)
+                  current = sessions.lastOrNull()
+                  show(0)
+
+                  if (crash.exists()) {
+                      val message = crash.readText()
+                      crash.delete()
+                      AlertDialog.Builder(this).setTitle("Erreur au dernier lancement")
+                          .setMessage(message).setPositiveButton("Fermer", null)
+                          .setNeutralButton("Partager") { _, _ -> share(message) }.show()
+                  }
+              }
+
+              override fun onDestroy() {
+                  stop = true
+                  frameLoader.shutdown()
+                  super.onDestroy()
+              }
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              private fun show(index: Int) {
+                  tab = index
+                  frameRequest++
+                  statusView = null
+                  bar = null
+                  page.removeAllViews()
+                  nav.removeAllViews()
+                  tabs.forEachIndexed { i, name ->
+                      val v = TextView(this)
+                      v.text = name
+                      v.textSize = 12f
+                      v.gravity = Gravity.CENTER
+                      v.setTextColor(if (i == index) GREEN else GREY)
+                      if (i == index) v.setTypeface(null, Typeface.BOLD)
+                      v.setOnClickListener { show(i) }
+                      nav.addView(v, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+                  }
+                  when (index) {
+                      0 -> home()
+                      1 -> analyzePage()
+                      2 -> results()
+                      3 -> coach()
+                      else -> history()
+                  }
+                  scroll.scrollTo(0, 0)
+              }
+
+              // ---------- Petits elements d'interface ----------
+
+              private fun text(parent: LinearLayout, value: String, size: Float = 15f, color: Int = Color.WHITE, bold: Boolean = false): TextView {
+                  val v = TextView(this)
+                  v.text = value
+                  v.textSize = size
+                  v.setTextColor(color)
+                  if (bold) v.setTypeface(null, Typeface.BOLD)
+                  v.setPadding(0, dp(3), 0, dp(3))
+                  parent.addView(v)
+                  return v
+              }
+
+              private fun round(color: String, radius: Int): GradientDrawable {
+                  val g = GradientDrawable()
+                  g.setColor(Color.parseColor(color))
+                  g.cornerRadius = dp(radius).toFloat()
+                  return g
+              }
+
+              private fun card(title: String? = null): LinearLayout {
+                  val c = LinearLayout(this)
+                  c.orientation = LinearLayout.VERTICAL
+                  c.background = round("#161C22", 18)
+                  c.setPadding(dp(16), dp(14), dp(16), dp(14))
+                  val lp = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+                  lp.topMargin = dp(12)
+                  page.addView(c, lp)
+                  if (title != null) text(c, title, 17f, bold = true)
+                  return c
+              }
+
+              private fun button(parent: LinearLayout, label: String, main: Boolean = false, action: () -> Unit): Button {
+                  val b = Button(this)
+                  b.text = label
+                  b.isAllCaps = false
+                  b.textSize = 15f
+                  b.stateListAnimator = null
+                  b.setTextColor(if (main) Color.BLACK else Color.WHITE)
+                  b.background = round(if (main) "#2EE6A6" else "#26303A", 14)
+                  b.setOnClickListener { action() }
+                  val lp = LinearLayout.LayoutParams(MATCH_PARENT, dp(50))
+                  lp.topMargin = dp(10)
+                  parent.addView(b, lp)
+                  return b
+              }
+
+              private fun row(parent: LinearLayout, left: String, right: String) {
+                  val r = LinearLayout(this)
+                  r.setPadding(0, dp(5), 0, dp(5))
+                  val a = TextView(this)
+                  a.text = left
+                  a.setTextColor(GREY)
+                  a.textSize = 14f
+                  val b = TextView(this)
+                  b.text = right
+                  b.setTextColor(Color.WHITE)
+                  b.textSize = 15f
+                  b.gravity = Gravity.END
+                  r.addView(a, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                  r.addView(b)
+                  parent.addView(r)
+              }
+
+              private fun chart(parent: LinearLayout, series: List<Series>, unit: String, marker: Double?) {
+                  val lp = LinearLayout.LayoutParams(MATCH_PARENT, dp(180))
+                  lp.topMargin = dp(8)
+                  parent.addView(ChartView(this, series, unit, marker), lp)
+              }
+
+              private fun format(m: Metric, v: Double?): String =
+                  if (v == null) "impossible à mesurer" else String.format("%.${m.digits}f", v) + m.unit
+
+              private fun share(content: String) {
+                  val i = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, content)
+                  startActivity(Intent.createChooser(i, "Partager"))
+              }
+
+              // ---------- Accueil ----------
+
+              private fun home() {
+                  text(page, "DartVision AI", 30f, bold = true)
+                  text(page, "Ton coach de fléchettes", 15f, GREY)
+                  val c = card("Tableau de bord")
+                  row(c, "Sessions", sessions.size.toString())
+                  row(c, "Lancers analysés", sessions.sumOf { it.shots.size }.toString())
+                  val last = sessions.lastOrNull()
+                  if (last == null) {
+                      text(c, "Filme tes premiers lancers pour voir tes mesures ici.", color = GREY)
+                  } else {
+                      row(c, "Dernière session", Store.day(last.date))
+                      val elbow = Analyzer.mean(last.shots.mapNotNull { it.m["elbowV"] })
+                      if (!elbow.isNaN()) row(c, "Coude, mouvement vertical", String.format("%.1f cm", elbow))
+                      val spread = Analyzer.std(last.shots.mapNotNull { it.m["rel"] })
+                      if (!spread.isNaN()) row(c, "Régularité du lâcher", String.format("± %.1f°", spread))
+                      val first = Coach.advise(last).firstOrNull()
+                      row(c, "Point à travailler", first?.name ?: "Aucun repéré")
+                  }
+                  button(c, "Analyser une vidéo", true) { show(1) }
+
+                  val today = Store.day(System.currentTimeMillis()).take(10)
+                  val done = sessions.filter { Store.day(it.date).take(10) == today }.sumOf { it.shots.size }
+                  val weekStart = System.currentTimeMillis() - 7L * 24 * 3600 * 1000
+                  val week = sessions.filter { it.date >= weekStart }.sumOf { it.shots.size }
+                  val g = card("Objectifs")
+                  row(g, "Aujourd'hui", "$done / 9 lancers analysés")
+                  row(g, "7 derniers jours", "$week / 45 lancers analysés")
+              }
+
+              // ---------- Analyse ----------
+
+              private fun analyzePage() {
+                  text(page, "Analyser", 28f, bold = true)
+                  val c = card("Ton profil")
+                  val right = prefs.getBoolean("right", true)
+                  button(c, if (right) "Main de lancer : droite" else "Main de lancer : gauche") {
+                      if (!running) {
+                          prefs.edit().putBoolean("right", !right).apply()
+                          show(1)
+                      }
+                  }
+                  text(c, "Ta taille en cm", 14f, GREY)
+                  val height = EditText(this)
+                  height.inputType = InputType.TYPE_CLASS_NUMBER
+                  height.setTextColor(Color.WHITE)
+                  height.setHintTextColor(GREY)
+                  height.hint = "Par exemple 178"
+                  val saved = prefs.getInt("height", 0)
+                  if (saved > 0) height.setText(saved.toString())
+                  c.addView(height)
+
+                  val v = card("Ta vidéo")
+                  text(v, "Téléphone immobile, à 2 ou 3 m, du côté de ton bras lanceur. Corps entier visible, une pause entre chaque lancer. 30 secondes maximum.", 14f, GREY)
+                  button(v, "Filmer") {
+                      saveHeight(height)
+                      open(Intent(MediaStore.ACTION_VIDEO_CAPTURE).putExtra(MediaStore.EXTRA_DURATION_LIMIT, 30), 1)
+                  }
+                  button(v, "Choisir une vidéo") {
+                      saveHeight(height)
+                      open(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("video/*"), 2)
+                  }
+
+                  val a = card("Analyse")
+                  statusView = text(a, status, 15f, GREY)
+                  val p = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
+                  p.max = 100
+                  p.progress = percent
+                  bar = p
+                  a.addView(p, LinearLayout.LayoutParams(MATCH_PARENT, dp(20)))
+                  if (running) {
+                      button(a, "Arrêter") { stop = true }
+                  } else {
+                      button(a, "Lancer l'analyse", true) {
+                          saveHeight(height)
+                          startAnalysis()
+                      }
+                  }
+              }
+
+              private fun saveHeight(field: EditText) {
+                  prefs.edit().putInt("height", field.text.toString().toIntOrNull() ?: 0).apply()
+              }
+
+              private fun open(intent: Intent, code: Int) {
+                  if (running) {
+                      Toast.makeText(this, "Une analyse est déjà en cours.", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  try {
+                      @Suppress("DEPRECATION")
+                      startActivityForResult(intent, code)
+                  } catch (e: Exception) {
+                      Toast.makeText(this, "Ouverture impossible : ${e.message}", Toast.LENGTH_LONG).show()
+                  }
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(code: Int, result: Int, data: Intent?) {
+                  @Suppress("DEPRECATION")
+                  super.onActivityResult(code, result, data)
+                  if (result != RESULT_OK) return
+                  val uri = data?.data
+                  if (uri == null) {
+                      status = "Vidéo non reçue. Utilise « Choisir une vidéo »."
+                  } else {
+                      video = uri
+                      percent = 0
+                      status = "Vidéo prête. Appuie sur « Lancer l'analyse »."
+                  }
+                  show(1)
+              }
+
+              private fun startAnalysis() {
+                  val uri = video
+                  val height = prefs.getInt("height", 0)
+                  if (uri == null) {
+                      statusView?.text = "Choisis d'abord une vidéo."
+                      return
+                  }
+                  if (height !in 100..230) {
+                      statusView?.text = "Indique ta taille en cm, entre 100 et 230."
+                      return
+                  }
+                  running = true
+                  stop = false
+                  percent = 0
+                  status = "Démarrage…"
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  show(1)
+                  val right = prefs.getBoolean("right", true)
+                  thread {
+                      var session: Session? = null
+                      var message = ""
+                      try {
+                          val s = Analyzer.analyze(applicationContext, uri, right, height.toDouble(), { p, m ->
+                              runOnUiThread {
+                                  percent = p
+                                  status = m
+                                  bar?.progress = p
+                                  statusView?.text = m
+                              }
+                          }, { stop })
+                          if (s.shots.isEmpty()) {
+                              message = "Analyse terminée, mais aucun lancer reconnu. Vérifie la main choisie et filme bien de côté."
+                          } else {
+                              Store.save(applicationContext, s)
+                              session = s
+                              message = "${s.shots.size} lancer(s) reconnu(s)."
+                          }
+                      } catch (e: InterruptedException) {
+                          message = "Analyse arrêtée."
+                      } catch (e: Throwable) {
+                          message = "Échec : ${e.message ?: e.javaClass.simpleName}"
+                      }
+                      val found = session
+                      val finalMessage = message
+                      runOnUiThread {
+                          running = false
+                          window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                          status = finalMessage
+                          if (found != null) {
+                              sessions = sessions + found
+                              current = found
+                              shotIndex = 0
+                              compareIndex = -1
+                              analyzedVideo = uri
+                              analyzedDate = found.date
+                              show(2)
+                          } else {
+                              show(1)
+                          }
+                      }
+                  }
+              }
+
+              // ---------- Resultats ----------
+
+              private fun curve(s: Session, shot: Shot, color: Int): Series = Series(color, shot.frames.mapNotNull {
+                  val a = Analyzer.elbowAngle(it, s.right)
+                  if (a.isNaN()) null else Pair((it.t - shot.release).toDouble(), a)
+              })
+
+              private fun results() {
+                  text(page, "Résultats", 28f, bold = true)
+                  val s = current
+                  if (s == null || s.shots.isEmpty()) {
+                      text(card(), "Tes lancers apparaîtront ici après une analyse.", color = GREY)
+                      return
+                  }
+                  shotIndex = shotIndex.coerceIn(0, s.shots.size - 1)
+                  if (compareIndex >= s.shots.size) compareIndex = -1
+                  val shot = s.shots[shotIndex]
+                  val other = if (compareIndex >= 0) s.shots[compareIndex] else null
+                  text(page, Store.day(s.date), 14f, GREY)
+
+                  val c = card("Lancer ${shotIndex + 1} sur ${s.shots.size}")
+                  if (s.shots.size > 1) {
+                      button(c, "Lancer suivant") {
+                          shotIndex = (shotIndex + 1) % s.shots.size
+                          show(2)
+                      }
+                      button(c, if (other == null) "Comparer avec un autre lancer" else "Comparé au lancer ${compareIndex + 1} (changer)") {
+                          compareIndex = if (compareIndex + 1 >= s.shots.size) -1 else compareIndex + 1
+                          if (compareIndex == shotIndex) {
+                              compareIndex = if (compareIndex + 1 >= s.shots.size) -1 else compareIndex + 1
+                          }
+                          show(2)
+                      }
+                  }
+                  if (other != null) text(c, "Vert : lancer ${shotIndex + 1}. Cyan : lancer ${compareIndex + 1}.", 14f, GREY)
+                  player(c, s, shot, other)
+
+                  val g = card("Angle du coude")
+                  text(g, "La ligne blanche marque le lâcher estimé.", 13f, GREY)
+                  val series = ArrayList<Series>()
+                  series.add(curve(s, shot, GREEN))
+                  if (other != null) series.add(curve(s, other, CYAN))
+                  chart(g, series, "°", 0.0)
+
+                  val m = card("Mesures")
+                  for (metric in METRICS) {
+                      var value = format(metric, shot.m[metric.key])
+                      if (other != null) value += "  |  " + format(metric, other.m[metric.key])
+                      row(m, "${metric.label} (${metric.note})", value)
+                  }
+                  row(m, "Déviation latérale du bras", "vue de face nécessaire")
+              }
+
+              private fun player(parent: LinearLayout, s: Session, shot: Shot, other: Shot?) {
+                  if (shot.frames.isEmpty()) return
+                  val view = SkeletonView(this)
+                  view.session = s
+                  view.a = shot
+                  view.b = other
+                  view.bSession = s
+                  val lp = LinearLayout.LayoutParams(MATCH_PARENT, dp(380))
+                  lp.topMargin = dp(10)
+                  parent.addView(view, lp)
+                  val label = text(parent, "", 14f, GREY)
+                  val seek = SeekBar(this)
+                  seek.max = shot.frames.size - 1
+                  parent.addView(seek, LinearLayout.LayoutParams(MATCH_PARENT, dp(40)))
+
+                  fun move(i: Int) {
+                      val f = shot.frames[i.coerceIn(0, shot.frames.size - 1)]
+                      view.offset = f.t - shot.release
+                      val a = Analyzer.elbowAngle(f, s.right)
+                      label.text = "${view.offset} ms par rapport au lâcher, coude : " +
+                          if (a.isNaN()) "non visible" else String.format("%.0f°", a)
+                      view.invalidate()
+                      loadFrame(view, s, f.t)
+                  }
+                  seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(b: SeekBar?, value: Int, user: Boolean) = move(value)
+                      override fun onStartTrackingTouch(b: SeekBar?) {}
+                      override fun onStopTrackingTouch(b: SeekBar?) {}
+                  })
+                  val start = shot.frames.indexOfFirst { it.t >= shot.release }.coerceAtLeast(0)
+                  if (start == 0) move(0) else seek.progress = start
+
+                  button(parent, "Image précédente") { seek.progress = (seek.progress - 1).coerceAtLeast(0) }
+                  button(parent, "Image suivante") { seek.progress = (seek.progress + 1).coerceAtMost(seek.max) }
+                  button(parent, "Lire au ralenti") {
+                      seek.progress = 0
+                      val step = object : Runnable {
+                          override fun run() {
+                              if (view.isAttachedToWindow && seek.progress < seek.max) {
+                                  seek.progress = seek.progress + 1
+                                  view.postDelayed(this, 180)
+                              }
+                          }
+                      }
+                      view.postDelayed(step, 180)
+                  }
+              }
+
+              private fun loadFrame(view: SkeletonView, s: Session, t: Long) {
+                  val uri = analyzedVideo ?: return
+                  if (analyzedDate != s.date) return
+                  val request = ++frameRequest
+                  frameLoader.execute {
+                      if (request != frameRequest) return@execute
+                      val r = MediaMetadataRetriever()
+                      try {
+                          r.setDataSource(applicationContext, uri)
+                          val bmp = r.getScaledFrameAtTime(t * 1000L, MediaMetadataRetriever.OPTION_CLOSEST, 640, 640)
+                          runOnUiThread {
+                              if (request == frameRequest) {
+                                  view.bitmap = bmp
+                                  view.invalidate()
+                              }
+                          }
+                      } catch (_: Exception) {
+                          // La video n'est plus accessible : le squelette seul reste affiche.
+                      } finally {
+                          try { r.release() } catch (_: Exception) { }
+                      }
+                  }
+              }
+
+              // ---------- Coach ----------
+
+              private fun coach() {
+                  text(page, "Coach", 28f, bold = true)
+                  val s = current
+                  if (s == null) {
+                      text(card(), "Analyse au moins un lancer pour recevoir des conseils.", color = GREY)
+                      return
+                  }
+                  text(page, "Session du ${Store.day(s.date)}", 14f, GREY)
+                  val list = Coach.advise(s)
+                  if (list.isEmpty()) {
+                      text(card("Rien de marquant"), "Aucun défaut ne dépasse les seuils sur cette session. Continue avec 6 lancers ou plus pour mieux juger ta régularité.", color = GREY)
+                  }
+                  for (a in list) {
+                      val c = card(a.name)
+                      text(c, "Gravité : ${a.severity}. Confiance : ${a.confidence}.", 13f, CYAN)
+                      text(c, a.seen)
+                      text(c, "Pourquoi c'est gênant", 14f, GREEN, true)
+                      text(c, a.why)
+                      text(c, "À corriger", 14f, GREEN, true)
+                      text(c, a.fix)
+                      text(c, "Exercice", 14f, GREEN, true)
+                      text(c, a.drill)
+                  }
+                  text(card(), "Les seuils sont des repères de départ. Un geste différent mais régulier n'est pas forcément un défaut.", 13f, GREY)
+              }
+
+              // ---------- Historique ----------
+
+              private fun history() {
+                  text(page, "Historique", 28f, bold = true)
+                  if (sessions.isEmpty()) {
+                      text(card(), "Aucune session enregistrée.", color = GREY)
+                      return
+                  }
+                  fun trend(title: String, unit: String, value: (Session) -> Double) {
+                      val pts = sessions.mapIndexed { i, s -> Pair(i + 1.0, value(s)) }.filter { !it.second.isNaN() }
+                      if (pts.size >= 2) {
+                          val c = card(title)
+                          text(c, "Plus c'est bas, plus tu es stable.", 13f, GREY)
+                          chart(c, listOf(Series(GREEN, pts)), unit, null)
+                      }
+                  }
+                  trend("Mouvement vertical du coude", " cm") { s -> Analyzer.mean(s.shots.mapNotNull { it.m["elbowV"] }) }
+                  trend("Variation de l'angle au lâcher", "°") { s -> Analyzer.std(s.shots.mapNotNull { it.m["rel"] }) }
+
+                  val c = card("Sessions")
+                  for (s in sessions.reversed()) {
+                      button(c, "${Store.day(s.date)}, ${s.shots.size} lancer(s)") {
+                          current = s
+                          shotIndex = 0
+                          compareIndex = -1
+                          show(2)
+                      }
+                  }
+                  val d = card("Données")
+                  button(d, "Exporter mes résultats") { share(Store.csv(sessions)) }
+                  button(d, "Effacer l'historique") {
+                      AlertDialog.Builder(this).setTitle("Tout effacer ?")
+                          .setMessage("Toutes tes sessions seront supprimées.")
+                          .setNegativeButton("Annuler", null)
+                          .setPositiveButton("Effacer") { _, _ ->
+                              Store.clear(this)
+                              sessions = emptyList()
+                              current = null
+                              show(4)
+                          }.show()
+                  }
+              }
+          }
+          FIN
+
+      - name: Compiler l'APK
+        run: |
+          gradle :app:assembleDebug --no-daemon --stacktrace
+          cp app/build/outputs/apk/debug/app-debug.apk DartVision-AI.apk
+          ls -lh DartVision-AI.apk
+
+      - name: Publier l'APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ github.run_number }}-${{ github.run_attempt }}
+        run: |
+          gh release create "$TAG" DartVision-AI.apk --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "DartVision AI $TAG" --notes "Telecharge DartVision-AI.apk, puis ouvre-le sur ton telephone."
